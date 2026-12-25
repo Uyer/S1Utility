@@ -1,0 +1,93 @@
+name: Build Mac app
+
+# Run by hand: Actions tab > Build Mac app > Run workflow
+on:
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: osx-arm64
+            label: AppleSilicon
+          - rid: osx-x64
+            label: Intel
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Test
+        run: dotnet test --configuration Release --nologo
+
+      - name: Set the name shown in the Mac menu bar
+        run: |
+          perl -pi -e 's/x:Class="S1Utility\.App"/x:Class="S1Utility.App" Name="S-1 Utility"/' S1Utility/App.axaml
+
+      - name: Compile
+        run: >
+          dotnet publish S1Utility/S1Utility.csproj
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:DebugType=none
+          --output publish
+
+      - name: Assemble the .app
+        run: |
+          APP="S-1 Utility.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" icon.iconset
+
+          # Program files (Windows DLLs from the MIDI library are not needed)
+          cp publish/S1Utility "$APP/Contents/MacOS/"
+          cp publish/*.dylib "$APP/Contents/MacOS/"
+          chmod +x "$APP/Contents/MacOS/S1Utility"
+
+          SRC=S1Utility/Assets/icon-512.png
+          for s in 16 32 128 256 512; do
+            sips -z $s $s "$SRC" --out "icon.iconset/icon_${s}x${s}.png" >/dev/null
+          done
+          for s in 16 32 128 256; do
+            d=$((s * 2))
+            sips -z $d $d "$SRC" --out "icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns icon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+
+          VERSION=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' S1Utility/S1Utility.csproj)
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>S-1 Utility</string>
+            <key>CFBundleDisplayName</key><string>S-1 Utility</string>
+            <key>CFBundleIdentifier</key><string>local.s1utility</string>
+            <key>CFBundleExecutable</key><string>S1Utility</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Contents/Info.plist"
+
+          # Local ("ad-hoc") signature, needed on Apple Silicon
+          codesign --force --sign - "$APP"/Contents/MacOS/*.dylib
+          codesign --force --sign - "$APP"
+          codesign --verify --strict "$APP"
+
+          ditto -c -k --keepParent "$APP" "S1Utility-mac-${{ matrix.label }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: S1Utility-mac-${{ matrix.label }}
+          path: S1Utility-mac-${{ matrix.label }}.zip
+          if-no-files-found: error
